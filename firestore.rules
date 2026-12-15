@@ -1,0 +1,75 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signedIn() { return request.auth != null; }
+    function pairData(pid) { return get(/databases/$(db)/documents/pairs/$(pid)).data; }
+    function isChild(pid) { return pairData(pid).childUid == request.auth.uid; }
+    function isParent(pid) { return pairData(pid).get('parentUid', null) == request.auth.uid; }
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    match /users/{uid} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['role', 'pairId', 'fcmToken'])
+        && request.resource.data.role in ['child', 'parent'];
+    }
+
+    // Maps a 6-digit code to a pair. Get only: codes cannot be listed.
+    match /pairCodes/{code} {
+      allow get: if signedIn();
+      allow create: if signedIn()
+        && code.matches('^[0-9]{6}$')
+        && request.resource.data.keys().hasOnly(['pairId', 'expiresAt'])
+        && isChild(request.resource.data.pairId);
+    }
+
+    match /pairs/{pid} {
+      allow read: if signedIn() && (resource.data.childUid == request.auth.uid
+        || resource.data.get('parentUid', null) == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.childUid == request.auth.uid
+        && request.resource.data.parentUid == null;
+      allow update: if signedIn() && (
+        // Child: anything except who the child is; may disconnect the parent.
+        (resource.data.childUid == request.auth.uid
+          && request.resource.data.childUid == resource.data.childUid
+          && (request.resource.data.get('parentUid', null) == null
+              || request.resource.data.get('parentUid', null) == resource.data.get('parentUid', null)))
+        // Parent joining with the pair's current, unexpired code.
+        || (resource.data.get('parentUid', null) == null
+          && request.resource.data.parentUid == request.auth.uid
+          && request.resource.data.joinCode == resource.data.code
+          && request.time < resource.data.codeExpiresAt
+          && onlyChanges(['parentUid', 'joinCode', 'tzOffsetMinutes', 'lastSeen', 'joinedAt']))
+        // Connected parent: heartbeat only.
+        || (resource.data.get('parentUid', null) == request.auth.uid
+          && onlyChanges(['lastSeen']))
+      );
+
+      match /medicines/{mid} {
+        allow read: if signedIn() && (isChild(pid) || isParent(pid));
+        allow delete: if signedIn() && isChild(pid);
+        allow create, update: if signedIn() && isChild(pid)
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 60
+          && request.resource.data.times is list
+          && request.resource.data.times.size() > 0
+          && request.resource.data.times.size() <= 8
+          && (request.resource.data.get('photo', null) == null
+              || (request.resource.data.photo is string
+                  && request.resource.data.photo.size() < 450000));
+      }
+
+      // Written by the parent phone (taken) and Cloud Functions (missed).
+      match /doses/{did} {
+        allow read: if signedIn() && (isChild(pid) || isParent(pid));
+        allow create, update: if signedIn() && isParent(pid)
+          && request.resource.data.status == 'taken'
+          && request.resource.data.keys().hasOnly(['medId', 'medName', 'dueAt', 'status', 'takenAt']);
+      }
+    }
+  }
+}
